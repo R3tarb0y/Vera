@@ -19,6 +19,3 @@ xlsxwriter==3.3.5
 
 # Cloud / Vercel runtime
 psycopg[binary]==3.2.9
-.vercel/
-.env*
-!.env.example

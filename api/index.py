@@ -31,7 +31,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-APP_DIR = Path(__file__).resolve().parent
+APP_DIR = Path(__file__).resolve().parent.parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
@@ -161,6 +161,9 @@ def application(environ: dict[str, Any], start_response):
     import server as server_module
 
     sock = _BufferedSocket()
+    if not os.environ.get("DATABASE_URL"):
+        start_response("503 Service Unavailable", [("Content-Type", "application/json"), ("Cache-Control", "no-store")])
+        return [b'{"error":{"code":"database_not_configured","message":"Database belum dikonfigurasi."}}']
     fake_server = _FakeServer(_get_service(), host_name, port)
     handler = server_module.Handler.__new__(server_module.Handler)
     handler.connection = sock
@@ -207,8 +210,6 @@ def application(environ: dict[str, Any], start_response):
     return [response_body]
 
 
-# Vercel also accepts a plain `handler` callable in some runtimes; WSGI
-# `application` above is the documented Python entrypoint.
-handler = application
+app = application
 
-__all__ = ["application", "handler"]
+__all__ = ["app", "application"]

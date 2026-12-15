@@ -64,12 +64,14 @@ CLOUD_MODE_ENV = "VERA_DEPLOY_MODE"
 
 
 def cloud_mode_enabled() -> bool:
+    if os.environ.get("VERCEL") == "1":
+        return True
     mode = os.environ.get(CLOUD_MODE_ENV, "").strip().casefold()
     if mode == "cloud":
         return True
     if mode == "local":
         return False
-    return bool(os.environ.get("DATABASE_URL")) and os.environ.get("VERCEL") == "1"
+    return False
 
 DOCUMENT_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
