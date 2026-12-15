@@ -52,6 +52,25 @@ import auth as auth_module
 import mom_requirements
 import references
 
+try:  # Optional at import time; required only when a Postgres URL is configured.
+    import pg_adapter  # noqa: F401
+except Exception:  # pragma: no cover - missing module must not break local SQLite mode
+    pg_adapter = None  # type: ignore[assignment]
+
+# Cloud (Vercel) mode: PostgreSQL-backed, no filesystem uploads, no local OCR,
+# no unauthenticated master setup over HTTP.  Set automatically when a
+# DATABASE_URL is present and VERA_DEPLOY_MODE is not forcing local mode.
+CLOUD_MODE_ENV = "VERA_DEPLOY_MODE"
+
+
+def cloud_mode_enabled() -> bool:
+    mode = os.environ.get(CLOUD_MODE_ENV, "").strip().casefold()
+    if mode == "cloud":
+        return True
+    if mode == "local":
+        return False
+    return bool(os.environ.get("DATABASE_URL")) and os.environ.get("VERCEL") == "1"
+
 DOCUMENT_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
 UPLOAD_SUFFIX_FAMILIES = {
@@ -178,6 +197,8 @@ class Config:
     uploads_dir: Path
     static_dir: Path
     workspace_root: Path
+    database_url: str | None = None
+    cloud_mode: bool = False
     max_body_bytes: int = 20 * 1024 * 1024
     max_upload_file_bytes: int = 12 * 1024 * 1024
     max_upload_files: int = 10
@@ -199,14 +220,20 @@ class Config:
     @classmethod
     def defaults(cls, **overrides) -> "Config":
         data_dir = APP_DIR / "data"
+        database_url = os.environ.get("DATABASE_URL") or None
+        cloud = cloud_mode_enabled()
         values = {
             "db_path": Path(os.environ.get("DAIKEN_DB_PATH", data_dir / "workspace.db")),
             "seed_path": Path(os.environ.get("DAIKEN_SEED_PATH", data_dir / "seed.json")),
             "uploads_dir": Path(os.environ.get("DAIKEN_UPLOADS_DIR", data_dir / "uploads")),
             "static_dir": Path(os.environ.get("DAIKEN_STATIC_DIR", APP_DIR / "static")),
             "workspace_root": Path(os.environ.get("DAIKEN_WORKSPACE_ROOT", APP_DIR.parent)),
+            "database_url": database_url,
+            "cloud_mode": cloud,
         }
         values.update(overrides)
+        if values.get("database_url") and values.get("cloud_mode") is None:
+            values["cloud_mode"] = cloud
         return cls(**values)
 
 
@@ -756,6 +783,17 @@ CREATE TABLE IF NOT EXISTS master_rules (
 # Service layer
 # ---------------------------------------------------------------------------
 
+def _pg_schema_cached() -> str:
+    return pg_adapter.translate_schema(SCHEMA)
+
+
+def _pg_schema() -> str:
+    """Postgres DDL derived from the canonical SQLite SCHEMA (see pg_adapter)."""
+    if pg_adapter is None:  # pragma: no cover - guarded by cloud-mode __init__
+        raise RuntimeError("pg_adapter unavailable: cannot build Postgres schema")
+    return _pg_schema_cached()
+
+
 class WorkspaceService:
     def __init__(self, config: Config):
         self.config = config
@@ -764,16 +802,28 @@ class WorkspaceService:
         self._login_attempts = {}
         self._extraction_semaphore = threading.BoundedSemaphore(1)
         self._parser_capacity = threading.BoundedSemaphore(1)
-        config.db_path.parent.mkdir(parents=True, exist_ok=True)
-        config.uploads_dir.mkdir(parents=True, exist_ok=True)
-        # Local workspace contains sessions, customer drawings and commercial data.
-        if os.name == "posix":
-            for directory in (config.db_path.parent, config.uploads_dir):
-                directory.chmod(0o700)
-            if config.db_path.exists():
-                config.db_path.chmod(0o600)
+        if config.cloud_mode:
+            # Serverless: no writable private filesystem, no chmod dance, and
+            # absolutely no fallback to an ephemeral local SQLite file.  A
+            # missing/invalid DATABASE_URL must fail closed here.
+            if not config.database_url:
+                raise RuntimeError(
+                    "Cloud mode requires DATABASE_URL (pooled Neon Postgres). "
+                    "Refusing to start with an ephemeral SQLite fallback."
+                )
+            if pg_adapter is None:
+                raise RuntimeError("pg_adapter module is unavailable for cloud mode.")
+        else:
+            config.db_path.parent.mkdir(parents=True, exist_ok=True)
+            config.uploads_dir.mkdir(parents=True, exist_ok=True)
+            # Local workspace contains sessions, customer drawings and commercial data.
+            if os.name == "posix":
+                for directory in (config.db_path.parent, config.uploads_dir):
+                    directory.chmod(0o700)
+                if config.db_path.exists():
+                    config.db_path.chmod(0o600)
         self._init_schema()
-        if os.name == "posix":
+        if not config.cloud_mode and os.name == "posix":
             for suffix in ("", "-wal", "-shm"):
                 private_file = Path(str(config.db_path) + suffix)
                 if private_file.exists():
@@ -814,30 +864,40 @@ class WorkspaceService:
             self._reapply_af_profile(project_id)
 
     # -- connections ------------------------------------------------------
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self):
+        if self.config.cloud_mode:
+            if pg_adapter is None:  # pragma: no cover - guarded in __init__
+                raise RuntimeError("pg_adapter unavailable in cloud mode")
+            return pg_adapter.PgConnection(self.config.database_url)
         connection = sqlite3.connect(str(self.config.db_path), timeout=15.0)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 5000")
         return connection
 
+    def _column_exists(self, connection, table: str, column: str) -> bool:
+        if getattr(self.config, "cloud_mode", False):
+            row = connection.execute(
+                "SELECT 1 FROM information_schema.columns WHERE table_name=? AND column_name=?",
+                (table, column),
+            ).fetchone()
+            return row is not None
+        return column in {
+            row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+        }
+
     def _init_schema(self) -> None:
         connection = self._connect()
         try:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(SCHEMA)
-            columns = {
-                row["name"] for row in connection.execute("PRAGMA table_info(issues)")
-            }
-            if "extra" not in columns:
+            if not self.config.cloud_mode:
+                connection.execute("PRAGMA journal_mode = WAL")
+            connection.executescript(SCHEMA if not self.config.cloud_mode else _pg_schema())
+            if not self._column_exists(connection, "issues", "extra"):
                 connection.execute(
                     "ALTER TABLE issues ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'"
                 )
-            item_columns = {
-                row["name"] for row in connection.execute("PRAGMA table_info(items)")
-            }
             for column, definition in ITEM_PROVENANCE_COLUMNS:
-                if column not in item_columns:
+                if not self._column_exists(connection, "items", column):
                     connection.execute(f"ALTER TABLE items ADD COLUMN {column} {definition}")
             # Fill only a missing panel series.  AF series wins; an unambiguous
             # legacy finishing name is labelled inferred.  Supported values are
@@ -860,16 +920,10 @@ class WorkspaceService:
                         "source": resolved["source"], "raw": resolved["raw"],
                     }), row["id"]),
                 )
-            project_columns = {
-                row["name"] for row in connection.execute("PRAGMA table_info(projects)")
-            }
-            if "af_quantity_unit" not in project_columns:
+            if not self._column_exists(connection, "projects", "af_quantity_unit"):
                 connection.execute("ALTER TABLE projects ADD COLUMN af_quantity_unit TEXT")
-            if "po_date" not in project_columns:
+            if not self._column_exists(connection, "projects", "po_date"):
                 connection.execute("ALTER TABLE projects ADD COLUMN po_date TEXT")
-            document_columns = {
-                row["name"] for row in connection.execute("PRAGMA table_info(documents)")
-            }
             for column, definition in (
                 ("extraction_method", "TEXT"),
                 ("extraction_status", "TEXT"),
@@ -879,7 +933,7 @@ class WorkspaceService:
                 ("reading_note", "TEXT"),
                 ("reading_reviewed_at", "TEXT"),
             ):
-                if column not in document_columns:
+                if not self._column_exists(connection, "documents", column):
                     connection.execute(f"ALTER TABLE documents ADD COLUMN {column} {definition}")
             references_seeded = connection.execute(
                 "SELECT value FROM meta WHERE key='master_references_seeded'"
@@ -1480,7 +1534,14 @@ class WorkspaceService:
         )
         return token, csrf
 
-    def setup_master(self, username: str, password: str, user_agent: str | None = None):
+    def setup_master(self, username: str, password: str, user_agent: str | None = None,
+                     allow_cloud: bool = False):
+        if getattr(self.config, "cloud_mode", False) and not allow_cloud:
+            raise ApiError(
+                403, "setup_local_only",
+                "Setup Master Admin pertama hanya dapat dilakukan melalui "
+                "provision-admin lokal (terminal), bukan HTTP cloud.",
+            )
         try:
             username = auth_module.validate_username(username)
             hashed = auth_module.hash_password(password)
@@ -2098,6 +2159,39 @@ class WorkspaceService:
         pricing = load_optional_module("pricing")
         extraction = load_optional_module("extraction")
         pricelist_module = load_optional_module("pricelist")
+        if getattr(self.config, "cloud_mode", False):
+            try:
+                seeded_at = self._read_seed_time()
+            except Exception:
+                seeded_at = None
+            return {
+                "status": "ok",
+                "time": utc_now(),
+                "database": "postgres",
+                "deploy_mode": "cloud",
+                "seed": {
+                    "loaded": bool(self.seed_status.get("loaded")),
+                    "seeded_at": seeded_at or self.seed_status.get("seeded_at"),
+                    "projects": self.seed_status.get("projects", 0),
+                    "error": self.seed_status.get("error"),
+                    "warnings": self.seed_status.get("warnings", []),
+                },
+                "modules": {
+                    "pricing": bool(pricing and hasattr(pricing, "calculate_project")),
+                    "extraction": False,
+                    "pricelist": bool(pricelist_module and hasattr(pricelist_module, "extract_pricelist")),
+                    "schedule": False,
+                },
+                "limits": {
+                    "max_body_bytes": self.config.max_body_bytes,
+                    "max_upload_file_bytes": 0,
+                    "max_upload_files": 0,
+                    "max_documents_per_extract": 0,
+                    "max_documents_per_project": 0,
+                    "extraction_deadline_seconds": self.config.extraction_deadline_seconds,
+                    "schedule_analysis_timeout_seconds": self.config.schedule_analysis_timeout_seconds,
+                },
+            }
         try:
             seeded_at = self._read_seed_time()
         except sqlite3.Error:
@@ -8079,7 +8173,8 @@ class WorkspaceService:
             raise ApiError(503, "pricing_unavailable", "Modul pricing/export tidak tersedia.")
         filename = f"Draft-QT-{slugify(project['name'])}.xlsx"
         try:
-            with tempfile.TemporaryDirectory(dir=str(self.config.uploads_dir)) as temporary:
+            export_dir = None if getattr(self.config, "cloud_mode", False) else str(self.config.uploads_dir)
+            with tempfile.TemporaryDirectory(dir=export_dir) as temporary:
                 destination = Path(temporary) / filename
                 options: dict[str, Any] = {"rules": approved_rules}
                 try:
@@ -8164,10 +8259,78 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _session_cookie(token: str) -> str:
-        return (
+        base = (
             f"{auth_module.SESSION_COOKIE}={token}; Path=/; Max-Age=86400; "
             "HttpOnly; SameSite=Strict"
         )
+        # Cloud is always HTTPS; the local loopback server is plain HTTP.
+        if cloud_mode_enabled():
+            base += "; Secure"
+        return base
+
+    @staticmethod
+    def _clear_session_cookie() -> str:
+        base = (
+            f"{auth_module.SESSION_COOKIE}=deleted; Path=/; Max-Age=0; "
+            "HttpOnly; SameSite=Strict"
+        )
+        if cloud_mode_enabled():
+            base += "; Secure"
+        return base
+
+    # Endpoints that depend on the local writable filesystem (uploads, local
+    # OCR/extraction, drawing crops) or on downloading stored files.  In cloud
+    # mode these are explicitly unsupported instead of failing obscurely or
+    # silently persisting files somewhere ephemeral.
+    _CLOUD_BLOCKED = (
+        (("POST",), ("api", "projects", "*", "upload")),
+        (("POST",), ("api", "projects", "*", "extract")),
+        (("POST",), ("api", "pricelists", "import")),
+        (("GET",), ("api", "pricelists", "*", "file")),
+        (("GET",), ("api", "documents", "*", "file")),
+        (("GET",), ("api", "documents", "*", "page")),
+        (("GET",), ("api", "documents", "*", "page.png")),
+        (("GET",), ("api", "documents", "*", "tile.png")),
+        (("POST",), ("api", "documents", "*", "scan")),
+        (("GET", "POST"), ("api", "documents", "*", "schedule")),
+        (("GET",), ("api", "documents", "*", "schedule", "*", "crop", "*")),
+        (("POST",), ("api", "documents", "*", "crop")),
+        (("GET",), ("api", "documents", "*", "crop", "*.png")),
+    )
+
+    @classmethod
+    def _cloud_blocked(cls, method: str, segments: list[str]) -> bool:
+        if not cloud_mode_enabled():
+            return False
+        for methods, pattern in cls._CLOUD_BLOCKED:
+            if method not in methods or len(pattern) != len(segments):
+                continue
+            matched = True
+            for want, got in zip(pattern, segments):
+                if want == "*":
+                    continue
+                if want.startswith("*."):
+                    suffix = want[1:]
+                    if not got.endswith(suffix):
+                        matched = False
+                        break
+                    continue
+                if want != got:
+                    matched = False
+                    break
+            if matched:
+                return True
+        return False
+
+    def _require_supported_cloud_route(self, method: str, segments: list[str]) -> None:
+        if self._cloud_blocked(method, segments):
+            raise ApiError(
+                501, "unsupported_in_cloud",
+                "Endpoint ini belum didukung di hosting cloud (butuh penyimpanan "
+                "file lokal / OCR lokal). Gunakan server lokal untuk upload dan "
+                "ekstraksi dokumen.",
+                headers={"X-VERA-Supported": "projects,rules,references,users,auth,export"},
+            )
 
     @staticmethod
     def _session_user(session: dict | None) -> dict | None:
@@ -8273,6 +8436,13 @@ class Handler(BaseHTTPRequestHandler):
         if raw is None:
             raise ApiError(400, "invalid_host", "Header Host wajib diisi.")
         host, port = self._split_authority(raw, 80)
+        if cloud_mode_enabled():
+            # Behind Vercel the public host is the deployment domain; loopback
+            # checks and port equality do not apply.  Reject empty/odd hosts
+            # only (already done by _split_authority).
+            if not host:
+                raise ApiError(400, "invalid_host", "Header Host tidak valid.")
+            return
         if port != self._server_port() or not self._is_loopback_host(host):
             raise ApiError(
                 403, "invalid_host",
@@ -8288,9 +8458,19 @@ class Handler(BaseHTTPRequestHandler):
             origin_port = parsed.port if parsed.port is not None else 80
         except ValueError:
             return False
-        if parsed.scheme.casefold() != "http" or parsed.username or parsed.password:
+        if parsed.username or parsed.password:
             return False
         origin_host = (parsed.hostname or "").strip()
+        if cloud_mode_enabled():
+            if parsed.scheme.casefold() not in ("http", "https"):
+                return False
+            if not origin_host:
+                return False
+            # Same host as the deployment; port is meaningless behind the
+            # platform proxy (usually absent / 443).
+            return origin_host.casefold() == host_header.casefold()
+        if parsed.scheme.casefold() != "http":
+            return False
         if not self._is_loopback_host(origin_host) or origin_port != host_port:
             return False
         return origin_host.casefold() == host_header.casefold()
@@ -8544,6 +8724,7 @@ class Handler(BaseHTTPRequestHandler):
         self._static_route(method, segments)
 
     def _api_route(self, method: str, segments: list[str]) -> None:
+        self._require_supported_cloud_route(method, segments)
         self._authorize_api(method, segments)
         if segments == ["api", "auth", "status"]:
             self._require(method, "GET")
@@ -8557,6 +8738,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if segments == ["api", "auth", "setup"]:
             self._require(method, "POST")
+            if cloud_mode_enabled():
+                raise ApiError(
+                    403, "setup_local_only",
+                    "Setup Master Admin pertama tidak tersedia di cloud. "
+                    "Jalankan provision-admin lokal dengan DATABASE_URL yang sama.",
+                )
             remote = (self.client_address or ("",))[0]
             if self.service.setup_required() and not _is_loopback_address(remote):
                 raise ApiError(403, "setup_local_only",
@@ -8586,10 +8773,7 @@ class Handler(BaseHTTPRequestHandler):
             self._read_body()
             self.service.logout(self._cookie_value(auth_module.SESSION_COOKIE))
             self._send_json(200, {"ok": True}, headers={
-                "Set-Cookie": (
-                    f"{auth_module.SESSION_COOKIE}=deleted; Path=/; Max-Age=0; "
-                    "HttpOnly; SameSite=Strict"
-                )
+                "Set-Cookie": self._clear_session_cookie()
             })
             return
         if segments == ["api", "auth", "me"]:
@@ -8988,6 +9172,19 @@ class Handler(BaseHTTPRequestHandler):
 # Entrypoint
 # ---------------------------------------------------------------------------
 
+def _provision_master(config: Config, username: str, password: str) -> dict:
+    """Create the first Master Admin from a trusted local terminal.
+
+    This is the *only* way to create the first account for a cloud
+    (Postgres) deployment: it requires shell access to an environment that
+    already has DATABASE_URL, so it can never be triggered unauthenticated
+    over HTTP.  It refuses to run when any user already exists.
+    """
+    service = WorkspaceService(config)
+    result = service.setup_master(username, password, allow_cloud=True)
+    return {"user": result["user"]}
+
+
 def build_server(config: Config, host: str = "127.0.0.1", port: int = 8765) -> WorkspaceHTTPServer:
     service = WorkspaceService(config)
     server_class = WorkspaceHTTPServer
@@ -9002,6 +9199,36 @@ def build_server(config: Config, host: str = "127.0.0.1", port: int = 8765) -> W
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_arguments = list(sys.argv[1:] if argv is None else argv)
+    if raw_arguments and raw_arguments[0] == "provision-admin":
+        parser = argparse.ArgumentParser(
+            description="Buat Master Admin pertama (hanya terminal lokal tepercaya)."
+        )
+        parser.add_argument("--username", required=True)
+        parser.add_argument(
+            "--password-env", default="VERA_ADMIN_PASSWORD",
+            help="Nama env var berisi kata sandi (default VERA_ADMIN_PASSWORD).",
+        )
+        parser.add_argument("--database-url", default=None,
+                            help="Override DATABASE_URL (default: dari environment).")
+        parser.add_argument("--seed", default=None)
+        parsed = parser.parse_args(raw_arguments[1:])
+        password = os.environ.get(parsed.password_env, "")
+        if not password:
+            parser.error(f"env var {parsed.password_env} harus terisi")
+        overrides: dict[str, Any] = {}
+        if parsed.database_url:
+            overrides["database_url"] = parsed.database_url
+            overrides["cloud_mode"] = True
+        if parsed.seed:
+            overrides["seed_path"] = Path(parsed.seed).expanduser()
+        config = Config.defaults(**overrides)
+        if not config.database_url and overrides.get("cloud_mode"):
+            parser.error("DATABASE_URL wajib untuk provision-admin cloud")
+        result = _provision_master(config, parsed.username, password)
+        print(f"Master Admin dibuat: {result['user']['username']} ({result['user']['id']})")
+        return 0
+
     parser = argparse.ArgumentParser(description="Daiken quotation workspace API (lokal).")
     subparsers = parser.add_subparsers(dest="command")
     run = subparsers.add_parser("run", help="Jalankan server HTTP lokal.")
@@ -9012,7 +9239,6 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--uploads", default=None, help="Direktori upload.")
     run.add_argument("--static", default=None, help="Direktori frontend statis.")
     run.add_argument("--reseed", action="store_true", help="Hapus database lalu seed ulang.")
-    raw_arguments = list(sys.argv[1:] if argv is None else argv)
     if not raw_arguments or raw_arguments[0] != "run":
         raw_arguments = ["run", *raw_arguments]
     arguments = parser.parse_args(raw_arguments)
@@ -9030,7 +9256,7 @@ def main(argv: list[str] | None = None) -> int:
         overrides["static_dir"] = Path(arguments.static).expanduser()
     config = Config.defaults(**overrides)
 
-    if arguments.reseed:
+    if arguments.reseed and not config.cloud_mode:
         for suffix in ("", "-wal", "-shm"):
             Path(str(config.db_path) + suffix).unlink(missing_ok=True)
 
@@ -9039,7 +9265,7 @@ def main(argv: list[str] | None = None) -> int:
     service = server.service
     host, port = server.server_address[0], server.server_address[1]
     print(f"Daiken workspace berjalan di http://{host}:{port}", flush=True)
-    print(f"Database : {config.db_path}", flush=True)
+    print(f"Database : {'postgres (cloud)' if config.cloud_mode else config.db_path}", flush=True)
     print(f"Seed     : {config.seed_path} ({'dimuat' if service.seed_status.get('loaded') else 'belum dimuat'})", flush=True)
     if service.seed_status.get("error"):
         print(f"PERINGATAN seed: {service.seed_status['error']}", flush=True)

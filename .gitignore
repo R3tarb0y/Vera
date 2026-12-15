@@ -20,3 +20,8 @@ stdout.txt
 static/assets/qt-daiken-dharma-indonesia.jpg
 static/assets/qt-door-images/
 .~lock.*#
+.vercel/
+.env
+.env.*
+!.env.example
+__pycache__/
