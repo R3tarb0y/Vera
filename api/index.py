@@ -145,11 +145,36 @@ def application(environ: dict[str, Any], start_response):
     query = environ.get("QUERY_STRING") or ""
     request_uri = path + (f"?{query}" if query else "")
 
-    try:
-        content_length = int(environ.get("CONTENT_LENGTH") or 0)
-    except (TypeError, ValueError):
-        content_length = 0
-    body = environ["wsgi.input"].read(content_length) if content_length > 0 else b""
+    # WSGI supplies a decoded stream, not raw HTTP chunk frames. Vercel may
+    # also mirror CONTENT_LENGTH as HTTP_CONTENT_LENGTH. Rebuild one header.
+    def reject(status):
+        start_response(status, [("Content-Type", "application/json")])
+        return [b'{"error":{"code":"invalid_body_length"}}']
+
+    lengths = {str(environ[k]).strip() for k in ("CONTENT_LENGTH", "HTTP_CONTENT_LENGTH")
+               if environ.get(k) not in (None, "")}
+    raw = next(iter(lengths), "0")
+    if len(lengths) > 1 or len(raw) > 12 or not raw.isascii() or not raw.isdigit():
+        return reject("400 Bad Request")
+    limit = 5 * 1024 * 1024
+    length = int(raw)
+    if length > limit:
+        return reject("413 Payload Too Large")
+    stream = environ["wsgi.input"]
+    if lengths:
+        body = stream.read(length) if length else b""
+        if len(body) != length:
+            return reject("400 Bad Request")
+    elif environ.get("wsgi.input_terminated") or environ.get("HTTP_TRANSFER_ENCODING", "").lower() == "chunked":
+        body = stream.read(limit + 1)
+        if len(body) > limit:
+            return reject("413 Payload Too Large")
+    else:
+        body = b""
+    environ = environ.copy()
+    for key in ("HTTP_TRANSFER_ENCODING", "HTTP_CONTENT_LENGTH", "HTTP_CONTENT_TYPE"):
+        environ.pop(key, None)
+    environ["CONTENT_LENGTH"] = str(len(body))
 
     host_header = environ.get("HTTP_HOST") or environ.get("SERVER_NAME") or "localhost"
     host_name = host_header.split(":")[0] or "localhost"
