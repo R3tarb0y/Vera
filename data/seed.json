@@ -1,0 +1,18 @@
+{
+  "projects": [],
+  "rules": [],
+  "issues": [],
+  "meta": {
+    "schema_version": 1,
+    "generated_by": "sanitized public seed (no client data)",
+    "source_root": "",
+    "currency": "IDR",
+    "project_count": 0,
+    "item_count": 0,
+    "quantity_total": 0,
+    "historical_value_total_idr": 0,
+    "pricelist_found": false,
+    "rules_approved": false,
+    "checks": []
+  }
+}
