@@ -5,9 +5,7 @@
   "installCommand": "pip install -r requirements.txt",
   "functions": {
     "api/index.py": {
-      "runtime": "python3.12",
-      "maxDuration": 60,
-      "memory": 1024
+      "maxDuration": 60
     }
   },
   "rewrites": [
