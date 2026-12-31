@@ -4186,7 +4186,7 @@ class WorkspaceService:
             ) i ON i.project_id=p.id
             LEFT JOIN (SELECT project_id, COUNT(*) AS total FROM documents GROUP BY project_id) d
               ON d.project_id=p.id
-            ORDER BY p.rowid
+            ORDER BY p.created_at DESC, p.rowid DESC
         """):
             summaries[row['id']] = dict(dict(row), open_issue_count=0, blocking_issue_count=0,
                 advisory_issue_count=0, pricing={'status': 'deferred', 'total_price': None, 'blockers': []})
@@ -8774,6 +8774,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {
                 "setup_required": self.service.setup_required(),
                 "authenticated": bool(session),
+                "cloud_mode": self.service.config.cloud_mode,
                 "user": self._session_user(session),
                 "csrf_token": session.get("csrf_token") if session else None,
             })

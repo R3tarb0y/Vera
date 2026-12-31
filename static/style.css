@@ -5255,5 +5255,23 @@ body.nav-open .sidebar { transform: none; }
 @media (prefers-reduced-motion: reduce) {
   .sidebar, .pc-rail-project, .pc-rail-tip, .journey-step, .precision-ledger-row { transition: none; }
 }
+.stored-readings {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  grid-column: 1 / -1;
+  margin: 6px 0;
+  padding: 8px 10px;
+  background: #f1f6fc;
+  border-left: 3px solid #0060ae;
+  border-radius: 4px;
+  color: #1d4567;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.stored-readings p { margin: 6px 0 0; }
+.online-project-picker { margin-bottom: 12px; max-width: 100%; white-space: normal; }
 
 

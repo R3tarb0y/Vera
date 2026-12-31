@@ -740,6 +740,7 @@ function openSourceProof(item) {
 
   const content = h('div', { class: 'source-proof' },
     h('p', { class: 'source-proof-lead', text: 'Bukti ini menunjukkan dari halaman dan metode mana nilai item berasal. Nilai yang tidak punya bukti tetap ditandai, bukan dianggap terverifikasi.' }),
+    storedReadings(item, true),
     h('dl', { class: 'source-proof-grid' }, rows.map(([label, value]) =>
       h('div', {}, h('dt', { text: label }), h('dd', { text: value }))
     ))
@@ -752,7 +753,7 @@ function openSourceProof(item) {
     actions: [
       { label: 'Tutup', onClick: closeFormDialog },
       doc ? {
-        label: 'Buka halaman di Dokumen & OCR',
+        label: state.auth?.cloud_mode ? 'Daftar dokumen' : 'Buka halaman di Dokumen & OCR',
         className: 'btn-secondary',
         onClick: () => {
           closeFormDialog();
@@ -1427,7 +1428,7 @@ async function bootWorkspace() {
   if (!location.hash || !parseHash().projectId) {
     if (state.projects.length) {
       const first = state.projects[0];
-      history.replaceState(null, '', '#/p/' + encodeURIComponent(first.id) + '/dokumen');
+      history.replaceState(null, '', '#/p/' + encodeURIComponent(first.id) + (state.auth?.cloud_mode ? '/data' : '/dokumen'));
     } else {
       renderNoProjects();
       return;
@@ -1467,7 +1468,7 @@ async function routeFromHash() {
   if (!parsed.projectId) {
     if (state.projects.length) {
       const first = state.projects[0];
-      history.replaceState(null, '', '#/p/' + encodeURIComponent(first.id) + '/dokumen');
+      history.replaceState(null, '', '#/p/' + encodeURIComponent(first.id) + (state.auth?.cloud_mode ? '/data' : '/dokumen'));
       return routeFromHash();
     }
     renderNoProjects();
@@ -1563,7 +1564,7 @@ function navigateToProject(id) {
   if (!guardedNavigation()) return;
   closeMobileNav();
   const same = state.project && state.project.id === id;
-  const stage = same && STAGE_LABELS[state.stage] ? state.stage : 'dokumen';
+  const stage = same && STAGE_LABELS[state.stage] ? state.stage : (state.auth?.cloud_mode ? 'data' : 'dokumen');
   const target = '#/p/' + encodeURIComponent(id) + '/' + stage;
   if (location.hash === target) routeFromHash();
   else location.hash = target;
@@ -1826,7 +1827,7 @@ function renderTopbar() {
     return;
   }
   els.topbarContext.appendChild(h('div', { class: 'cmd-project-block' },
-    h('span', { class: 'topbar-eyebrow', text: project.customer || 'Proyek' }),
+    h('span', { class: 'topbar-eyebrow', text: state.auth?.cloud_mode ? `Pilih proyek · ${state.projects.length}` : (project.customer || 'Proyek') }),
     h('button', {
       type: 'button',
       class: 'topbar-title cmd-project',
@@ -2047,6 +2048,11 @@ function renderView() {
   if (!state.project) {
     renderNoProjects();
     return;
+  }
+  if (state.auth?.cloud_mode && ['dokumen', 'data'].includes(state.stage)) {
+    els.view.appendChild(h('button', {type:'button', class:'btn btn-secondary online-project-picker',
+      onClick:()=>{ els.search.value=''; state.search=''; renderSidebar(); openMobileNav(); els.search.focus(); }
+    }, icon('search'), `Pilih proyek (${state.projects.length})`));
   }
   if (state.stage === 'dokumen') renderDocuments();
   else if (state.stage === 'data') renderItems();
@@ -2341,7 +2347,25 @@ function renderIssueRow(issue) {
 /* Documents                                                           */
 /* ------------------------------------------------------------------ */
 
+function renderOnlineDocuments(project) {
+  const docs = project.documents || [];
+  const items = project.items || [];
+  els.view.appendChild(h('section', { class:'panel' },
+    h('div', { class:'panel-body' },
+      h('h1', {class:'page-title', text:'Dokumen · ' + project.name}),
+      h('p', {class:'page-sub', text:'Hasil pembacaan tersimpan di VERA online. Berkas asli dan ekstraksi ulang hanya tersedia di aplikasi lokal.'}),
+      h('button',{type:'button',class:'btn btn-primary',onClick:()=>goStage('data')}, `Data Pintu · ${items.length} item`),
+      !docs.length ? h('p',{class:'doc-empty',text:'Tidak ada metadata dokumen untuk proyek ini.'}) : null,
+      docs.map(doc=>h('div',{style:{padding:'14px 0',borderBottom:'1px solid #dce6ed',overflowWrap:'anywhere'}},
+        h('strong',{text:doc.name}),
+        h('div',{class:'small muted',text:`${doc.pages ?? '—'} halaman · ${items.filter(i=>i.source?.file===doc.name).length} item bersumber di sini · ` + ({ok:'Diproses',partial:'Terbaca sebagian',unreadable:'Tidak terbaca'}[doc.extraction_status] || 'Belum lengkap')})
+      ))
+    )
+  ));
+}
+
 function renderDocuments() {
+  if (state.auth?.cloud_mode) return renderOnlineDocuments(state.project);
   const project = state.project;
   const documents = project.documents || [];
   if (!state.selectedDocId || !documents.some((doc) => doc.id === state.selectedDocId)) {
@@ -2445,7 +2469,7 @@ function renderDocuments() {
       h('h2', { text: 'Belum ada dokumen' }),
       h('p', { text: 'Unggah AF atau gambar kerja untuk mulai meninjau sumber dan menjalankan OCR.' }),
       h('button', { type: 'button', class: 'btn btn-primary', onClick: () => input.click() },
-        icon('upload'), 'Unggah dokumen'
+        icon('upload'), state.auth?.cloud_mode ? 'Daftar dokumen' : 'Baca dokumen'
       )
     ));
     return;
@@ -3940,7 +3964,7 @@ function renderItems() {
     ),
     h('div', { class: 'page-actions' },
       h('button', { type: 'button', class: 'btn btn-primary', onClick: () => goStage('dokumen') },
-        icon('upload'), 'Baca dokumen'
+        icon('upload'), state.auth?.cloud_mode ? 'Daftar dokumen' : 'Baca dokumen'
       ),
       h('button', { type: 'button', class: 'btn btn-ghost', onClick: () => openItemEditor(null) },
         icon('plus'), 'Tambah manual'
@@ -3968,9 +3992,9 @@ function renderItems() {
     els.view.appendChild(h('div', { class: 'panel empty-state', style: { marginTop: '0' } },
       h('div', { class: 'empty-mark' }, icon('ocr')),
       h('h2', { text: 'Belum ada item terbaca' }),
-      h('p', { text: 'Item pintu berasal dari pembacaan AF atau gambar kerja. Unggah dan ekstrak dokumen terlebih dahulu; data yang belum terbaca tetap kosong sampai ada bukti.' }),
+      h('p', { text: state.auth?.cloud_mode ? `Proyek ini memuat ${(project.documents || []).length} dokumen, tetapi belum memiliki baris Data Pintu. Periksa sumber di aplikasi lokal.` : 'Item pintu berasal dari pembacaan AF atau gambar kerja. Unggah dan ekstrak dokumen terlebih dahulu; data yang belum terbaca tetap kosong sampai ada bukti.' }),
       h('button', { type: 'button', class: 'btn btn-primary', onClick: () => goStage('dokumen') },
-        icon('upload'), 'Buka dokumen & OCR'
+        icon('upload'), state.auth?.cloud_mode ? 'Daftar dokumen' : 'Buka dokumen & OCR'
       ),
       h('button', { type: 'button', class: 'link-btn secondary-link', onClick: () => openItemEditor(null) },
         'Tambah item manual (override)'
@@ -4025,6 +4049,36 @@ function afMaterialText(item) {
   return parts.join(' · ');
 }
 
+function storedReadings(item, detail=false) {
+  const evidence=item?.evidence || {};
+  function list(raw) {
+    try {
+      const rows=typeof raw==='string' ? JSON.parse(raw) : raw;
+      return Array.isArray(rows) ? rows.filter(r=>r && Number.isInteger(r.page) && r.page>0) : [];
+    } catch { return []; }
+  }
+  const dims=list(evidence.dimension_v8).filter(r=>r.code===item.code && Number.isFinite(r.value));
+  const checks=list(evidence.dimension_v9);
+  if (!dims.length && !checks.length) return null;
+  const section=h('div',{class:'stored-readings'},h('strong',{text:'Angka gambar · mm · belum dikonfirmasi'}));
+  const statuses=new Map(Object.entries({agree:'Bacaan cocok',disagree:'Bacaan berbeda',incomplete:'Belum lengkap',unresolved:'Perlu diperiksa',blank_cell:'Sel jadwal kosong',not_rendered:'Belum dirender',unreadable:'Tidak terbaca',component_only:'Ukuran komponen'}));
+  for (const [key,label] of [['width_mm','Lebar'],['height_mm','Tinggi'],['thickness_mm','Tebal']]) {
+    const readings=dims.filter(r=>r.field===key);
+    const notes=checks.filter(r=>r.field===key);
+    const values=[...new Set(readings.map(r=>`${r.method==='compound_width'?r.text:r.value} (hal. ${r.page})`))];
+    if (!detail && !values.length && !notes.length) continue;
+    const warning=notes.some(r=>r.status!=='agree') || readings.some(r=>r.status==='conflict');
+    const info=values.join(' / ') || (notes.length ? (statuses.get(notes[0].status)||'Periksa') : 'Belum ada bukti terpisah');
+    section.append(h('div',{text:`${label}: ${info}${values.length && warning?' · cek':''}`}));
+    if (detail) for (const row of notes) {
+      const pair=row.ocr || row.model ? ` · OCR: ${row.ocr || '—'} · Model: ${row.model || '—'}` : '';
+      section.append(h('div',{class:'small muted',text:`Hal. ${row.page} · ${statuses.get(row.status)||'Periksa'}${pair}`}));
+    }
+  }
+  if (detail) section.append(h('p',{text:'Angka ini berasal dari gambar, bukan ukuran produksi yang disetujui.'}));
+  return section;
+}
+
 function renderItemRow(item) {
   const pricing = itemPricing(item);
   const historical = item.historical || {};
@@ -4070,8 +4124,8 @@ function renderItemRow(item) {
     ),
     h('td', {},
       h('div', { class: 'item-dims', style: { marginTop: '0' } },
-        h('span', { text: dims || 'Ukuran belum diisi' })
-      )
+        h('span', { text: dims || 'Ukuran produksi belum diisi' })
+      ),storedReadings(item)
     ),
     h('td', { class: 'col-qty' },
       isNum(item.quantity)
@@ -4119,10 +4173,11 @@ function renderItemCard(item) {
       h('span', { class: 'source-method', text: itemSourceMethod(item).kind === 'ocr' ? 'OCR' : itemSourceMethod(item).kind === 'native' ? 'native' : itemSourceMethod(item).label })
     ) : null,
     renderLayerTrack(item, false),
+    storedReadings(item),
     h('div', { class: 'item-card-foot' },
       h('div', { class: 'item-card-meta' },
         h('span', {}, 'Qty ', h('strong', { text: isNum(item.quantity) ? fmtNum(item.quantity) : '—' })),
-        h('span', { text: dims || 'Ukuran belum diisi' }),
+        h('span', { text: dims || 'Ukuran produksi belum diisi' }),
         itemHasHistorical(item) ? h('span', { class: 'badge badge-historical', text: 'Historis' }) : null
       ),
       h('div', { class: 'item-card-price' },
@@ -4519,6 +4574,8 @@ function openItemEditor(existing) {
   }
 
   const form = h('form', { id: 'itemForm', novalidate: true });
+  const readings = storedReadings(item, true);
+  if (readings) form.appendChild(readings);
   const errorBox = h('p', { class: 'form-error', role: 'alert', hidden: true });
 
   const sourceList = h('datalist', { id: 'sourceDocs' },
@@ -4766,7 +4823,7 @@ function openItemEditor(existing) {
             state.selectedDocId = target.id;
             goStageDirect('dokumen');
           }
-        }, 'Lihat dokumen sumber', icon('external'))
+        }, state.auth?.cloud_mode ? 'Daftar dokumen' : 'Lihat dokumen sumber', icon('external'))
         : null
     )
   ));
@@ -8084,7 +8141,7 @@ function renderPricing() {
       h('p', { text: 'Data pintu dibaca dari AF dan gambar kerja. Setelah data lengkap, server mengusulkan komponen dari katalog; nilai yang belum dibuktikan tidak diisi dengan harga.' }),
       h('div', { class: 'pricing-empty-actions' },
         h('button', { type: 'button', class: 'btn btn-primary', style: { marginTop: '14px' }, onClick: () => goStage('dokumen') },
-          icon('upload'), 'Baca dokumen'
+          icon('upload'), state.auth?.cloud_mode ? 'Daftar dokumen' : 'Baca dokumen'
         ),
         h('button', { type: 'button', class: 'btn btn-ghost', style: { marginTop: '14px' }, onClick: () => goStage('data') },
           'Periksa Data Pintu'

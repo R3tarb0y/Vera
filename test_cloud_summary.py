@@ -57,9 +57,9 @@ class PgSummary(unittest.TestCase):
         rows = result['projects']
         self.assertEqual((len(rows), sum(p['item_count'] for p in rows),len(result['global_issues'])),(24,287,1))
         self.assertEqual(sum(p['candidate_count'] for p in rows),285)
-        first = rows[0]
+        first = next(p for p in rows if p["id"] == "p1")
         self.assertEqual((first['document_count'],first['confirmed_count'],first['blocking_issue_count'],first['advisory_issue_count']),(52,1,1,1))
-        self.assertEqual(rows[-1]['item_count'],0)
+        self.assertEqual(rows[0]['item_count'],0)
         self.assertEqual(first['pricing']['status'],'deferred')
         self.assertIsNone(first['pricing']['total_price'])
         self.assertIn('review',svc.get_project('p1'))
