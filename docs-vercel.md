@@ -10,7 +10,7 @@ must never be pasted into chat, issues, commits or logs.
 |---|---|---|
 | Static UI | Vercel static output (`static/`) | `vercel.json` sets `outputDirectory: "static"`. Only this directory is published from the repo root — no source, `data/`, `.git/` or private files are served. |
 | API | Vercel Python function `api/index.py` | Thin WSGI shim around the existing `server.Handler`; no duplicated auth/routing logic. `/api/*` rewrites to it. |
-| Database | Neon Postgres (`vera` DB) via pooled `DATABASE_URL` | Schema is created idempotently on first boot from the canonical SQLite DDL, translated by `pg_adapter.py`. |
+| Database | Neon Postgres (`vera` DB) via pooled `DATABASE_URL` | The operator applies migrations separately. HTTP startup never runs schema changes, seed imports or AF backfills. |
 | Local mode | `python server.py run` (loopback SQLite) | Unchanged. Set `VERA_DEPLOY_MODE=local` to force it. |
 
 Cloud mode is enabled when `VERA_DEPLOY_MODE=cloud`, or automatically when
@@ -27,7 +27,9 @@ SQLite fallback, ever.
    Preview as needed):
    - `DATABASE_URL` = pooled Neon connection string
    - `VERA_DEPLOY_MODE` = `cloud`
-3. **Deploy** — push `main` (Vercel Git integration) or run
+3. **Initialize a new database** from a trusted terminal using `VERA_DEPLOY_MODE=cloud python cloud_maintenance.py schema --apply` with DATABASE_URL already set securely. Back up first: this runs the existing schema routine including missing reference defaults and legacy field migration; no seed file is imported. Existing provisioned databases need no migration for this release. Never run this from a request. To reapply a stored AF profile only on a specific draft after operator review, run `VERA_DEPLOY_MODE=cloud python cloud_maintenance.py af --project-id ID --apply`. Take a database backup first. Project lists defer pricing until detail is opened.
+
+   **Deploy** — push `main` (Vercel Git integration) or run
    `vercel deploy --prod` from the repo root with the project linked.
 4. **Provision the first Master Admin** (only via a trusted local terminal
    that has the same `DATABASE_URL` — never over HTTP):
@@ -91,7 +93,7 @@ DATABASE_URL=postgresql://…/vera_test_db VERA_DEPLOY_MODE=cloud \
 python3 tests/test_local_regression.py   # local SQLite mode must stay green
 ```
 
-The cloud smoke covers: schema bootstrap on an empty DB, CLI-style
+The legacy smoke suite requires prior schema initialization. For the current PostgreSQL regression run `VERA_TEST_PG=disposable pg_virtualenv python -m unittest -q` on a machine with PostgreSQL tools. The legacy smoke covers: CLI-style
 provisioning, second-provision refusal, HTTP setup block, login
 (case-insensitive username), wrong-password rejection, `Secure` cookies,
 project create/read, all six blocked-endpoint families (501), cross-origin

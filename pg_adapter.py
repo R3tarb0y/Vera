@@ -163,7 +163,9 @@ def translate_sql(sql: str) -> str:
         flags=re.I,
     )
     sql = _convert_insert_or(sql)
-    sql = _outside_literals(sql, lambda c: c.replace("?", "%s"))
+    # PgCursor always binds a parameter tuple. Escape existing percent signs
+    # (including LIKE patterns) before generating psycopg placeholders.
+    sql = _outside_literals(sql.replace("%", "%%"), lambda c: c.replace("?", "%s"))
     return sql.strip()
 
 

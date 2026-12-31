@@ -900,7 +900,12 @@ function itemsNeedingData(project) {
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
 
+function isLocalWorkspace() {
+  return ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
+}
+
 function errorMessage(data, status) {
+  if (!isLocalWorkspace() && status === 504) return 'Waktu respons VERA online habis. Silakan coba lagi.';
   const error = data && data.error;
   if (typeof error === 'string' && error) return error;
   if (error && error.message) return error.message;
@@ -922,7 +927,7 @@ async function request(path, options = {}) {
   try {
     response = await fetch(path, opts);
   } catch (_) {
-    throw new Error('Tidak dapat menghubungi server lokal. Pastikan aplikasi masih berjalan.');
+    throw new Error(isLocalWorkspace() ? 'Tidak dapat menghubungi server lokal. Pastikan aplikasi masih berjalan.' : 'Koneksi ke VERA online gagal. Periksa koneksi internet lalu coba lagi.');
   }
   const text = await response.text();
   let data = null;
@@ -2075,14 +2080,14 @@ function renderBootError(error) {
   els.topbarContext.appendChild(h('span', { class: 'topbar-eyebrow', text: 'Ruang kerja' }));
   els.topbarContext.appendChild(h('span', { class: 'topbar-title', text: 'Tidak dapat memuat data' }));
   els.projectCount.textContent = '—';
-  els.projectList.replaceChildren(h('p', { class: 'doc-empty', text: 'Server lokal tidak merespons.' }));
+  els.projectList.replaceChildren(h('p', { class: 'doc-empty', text: isLocalWorkspace() ? 'Server lokal tidak merespons.' : 'Daftar proyek belum tersedia.' }));
   els.stageNav.replaceChildren();
 
   els.view.setAttribute('aria-busy', 'false');
   els.view.replaceChildren(h('div', { class: 'error-state' },
     h('div', { class: 'empty-mark' }, icon('alert')),
-    h('h2', { class: 'page-title', text: 'Server lokal tidak dapat dihubungi' }),
-    h('p', { class: 'page-sub', text: 'Pastikan aplikasi berjalan di alamat ini, lalu coba lagi. Data tidak diubah.' }),
+    h('h2', { class: 'page-title', text: isLocalWorkspace() ? 'Server lokal tidak dapat dihubungi' : 'VERA online belum dapat dimuat' }),
+    h('p', { class: 'page-sub', text: isLocalWorkspace() ? 'Pastikan aplikasi berjalan di alamat ini, lalu coba lagi. Data tidak diubah.' : 'Layanan belum merespons. Coba lagi atau hubungi admin jika masalah berulang.' }),
     h('div', { class: 'error-detail', text: error.message || String(error) }),
     h('button', { type: 'button', class: 'btn btn-primary', style: { marginTop: '16px' }, onClick: boot },
       icon('refresh'), 'Coba lagi'
@@ -9807,7 +9812,7 @@ function openCreateProject() {
     title: 'Proyek baru',
     subtitle: 'Mulai ruang kerja kosong. Unggah dokumen setelah proyek dibuat.',
     content: form,
-    footNote: 'Data disimpan di SQLite lokal.',
+    footNote: isLocalWorkspace() ? 'Data disimpan di SQLite lokal.' : 'Data disimpan di database VERA online.',
     actions: [
       { label: 'Batal', onClick: closeFormDialog },
       { label: 'Buat proyek', className: 'btn btn-primary', onClick: submit }

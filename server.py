@@ -815,6 +815,9 @@ class WorkspaceService:
                 )
             if pg_adapter is None:
                 raise RuntimeError("pg_adapter module is unavailable for cloud mode.")
+            # Cloud DDL and data backfills are operator jobs, never request work.
+            self.seed_status = {"loaded": False, "warnings": []}
+            return
         else:
             config.db_path.parent.mkdir(parents=True, exist_ok=True)
             config.uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -2164,15 +2167,15 @@ class WorkspaceService:
         if getattr(self.config, "cloud_mode", False):
             try:
                 seeded_at = self._read_seed_time()
-            except Exception:
-                seeded_at = None
+            except Exception as exc:
+                raise ApiError(503, "database_unavailable", "Database VERA belum dapat dihubungi.") from exc
             return {
                 "status": "ok",
                 "time": utc_now(),
                 "database": "postgres",
                 "deploy_mode": "cloud",
                 "seed": {
-                    "loaded": bool(self.seed_status.get("loaded")),
+                    "loaded": bool(seeded_at),
                     "seeded_at": seeded_at or self.seed_status.get("seeded_at"),
                     "projects": self.seed_status.get("projects", 0),
                     "error": self.seed_status.get("error"),
@@ -2440,7 +2443,7 @@ class WorkspaceService:
             "blockers": [reason],
         }
 
-    def _calculate_project_pricing(self, project: dict, rules: list[dict]) -> dict:
+    def _calculate_project_pricing(self, project: dict, rules: list[dict], *, connection=None) -> dict:
         module = load_optional_module("pricing")
         items = project.get("items") or []
         quote_items = [
@@ -2456,7 +2459,7 @@ class WorkspaceService:
                     item["pricing"] = self._pricing_unavailable("Modul pricing tidak tersedia.")
             return self._pricing_unavailable("Modul pricing tidak tersedia.")
 
-        catalog_entries = self._read(lambda connection: self._catalog_entries(connection))
+        catalog_entries = self._catalog_entries(connection) if connection is not None else self._read(self._catalog_entries)
         for item in items:
             if not is_quote_item(item):
                 item["pricing"] = self._candidate_pricing()
@@ -2520,7 +2523,7 @@ class WorkspaceService:
     def _project_with_pricing(self, connection, project_id: str) -> tuple[dict, dict]:
         project = self._load_project(connection, project_id)
         rules = self._load_rules(connection)
-        pricing = self._calculate_project_pricing(project, rules)
+        pricing = self._calculate_project_pricing(project, rules, connection=connection)
         return project, pricing
 
     # -- pre-QT reading review --------------------------------------------
@@ -4164,7 +4167,44 @@ class WorkspaceService:
             return {"project": project, "pricing": pricing, "review": review}
         return self._read(run)
 
+    def _cloud_summaries(self, connection) -> dict:
+        # Aggregate independently to avoid multiplying counts by document count.
+        summaries = {}
+        for row in connection.execute("""
+            SELECT p.id, p.name, p.customer, p.af_quantity, p.af_quantity_unit,
+                   p.po_date, p.status, p.approved_at, p.updated_at,
+                   COALESCE(i.total, 0) AS item_count,
+                   COALESCE(i.candidates, 0) AS candidate_count,
+                   COALESCE(i.quoted, 0) AS confirmed_count,
+                   COALESCE(d.total, 0) AS document_count
+            FROM projects p
+            LEFT JOIN (
+                SELECT project_id, COUNT(*) AS total,
+                       COUNT(*) FILTER (WHERE LOWER(TRIM(status))='candidate') AS candidates,
+                       COUNT(*) FILTER (WHERE LOWER(TRIM(status)) NOT IN ('candidate','rejected')) AS quoted
+                FROM items GROUP BY project_id
+            ) i ON i.project_id=p.id
+            LEFT JOIN (SELECT project_id, COUNT(*) AS total FROM documents GROUP BY project_id) d
+              ON d.project_id=p.id
+            ORDER BY p.rowid
+        """):
+            summaries[row['id']] = dict(dict(row), open_issue_count=0, blocking_issue_count=0,
+                advisory_issue_count=0, pricing={'status': 'deferred', 'total_price': None, 'blockers': []})
+        # Keep the same advisory decoding as the detail endpoint, including legacy JSON.
+        global_issues = []
+        for issue in connection.execute("SELECT * FROM issues WHERE project_id IS NULL OR status!='resolved' ORDER BY rowid"):
+            parsed = self._row_to_issue(issue)
+            if issue['project_id'] is None:
+                global_issues.append(parsed)
+            elif issue['project_id'] in summaries:
+                summary = summaries[issue['project_id']]
+                summary['open_issue_count'] += 1
+                summary['advisory_issue_count' if parsed.get('advisory') else 'blocking_issue_count'] += 1
+        return {'projects': list(summaries.values()), 'global_issues': global_issues, 'count': len(summaries)}
+
     def list_projects(self) -> dict:
+        if self.config.cloud_mode:
+            return self._read(self._cloud_summaries)
         def run(connection):
             summaries = []
             for row in connection.execute("SELECT id FROM projects ORDER BY rowid"):
@@ -6555,8 +6595,8 @@ class WorkspaceService:
             drawing_total = connection.execute(
                 "SELECT SUM(qty) FROM (SELECT UPPER(REPLACE(REPLACE(code, '.', ''), ' ', ''))"
                 " AS norm, MAX(quantity) AS qty FROM items WHERE project_id=?"
-                " AND code IS NOT NULL AND code NOT LIKE 'W%' GROUP BY norm)",
-                (project_id,),
+                " AND code IS NOT NULL AND UPPER(code) NOT LIKE ? GROUP BY norm) AS distinct_codes",
+                (project_id, "W%"),
             ).fetchone()[0]
             if drawing_total is not None and float(drawing_total) != float(af_quantity):
                 advisory_reasons.append(
